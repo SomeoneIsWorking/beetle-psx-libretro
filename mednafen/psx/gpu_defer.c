@@ -103,10 +103,17 @@ static unsigned DeferSplit(DeferRect r, int32_t out[4][4])
    return n;
 }
 
+static bool DeferWraps(DeferRect r);
+
 static bool DeferOverlap(DeferRect a, DeferRect b)
 {
    int32_t pa[4][4], pb[4][4];
-   unsigned na = DeferSplit(a, pa), nb = DeferSplit(b, pb), i, j;
+   unsigned na, nb, i, j;
+   if (!DeferWraps(a) && !DeferWraps(b))
+      return a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0
+          && a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+   na = DeferSplit(a, pa);
+   nb = DeferSplit(b, pb);
    for (i = 0; i < na; i++)
       for (j = 0; j < nb; j++)
          if (pa[i][0] < pb[j][2] && pb[j][0] < pa[i][2] && pa[i][1] < pb[j][3] && pb[j][1] < pa[i][3])
@@ -407,6 +414,92 @@ void GPU_SettlePixels(int32_t x, int32_t y, int32_t w, int32_t h)
 {
    if (Defer.on && Defer.any_dirty && DeferTiles(DeferMakeRect(x, y, w, h), false))
       DeferReplay();
+}
+
+/* Read pixel k of `r` as an offset into `w` (an h-row rect at `w`'s corner, row-major), or -1 outside it. */
+static int32_t DeferOffsetIn(DeferRect r, int32_t k, DeferRect w)
+{
+   const int32_t dx = (r.x + k % r.w - w.x) & 1023;
+   const int32_t dy = (r.y + k / r.w - w.y) & 511;
+   return (dx < w.w && dy < w.h) ? dy * w.w + dx : -1;
+}
+
+/* `r` as the log will leave it, built from the pending fills and uploads without replaying: the pixels
+ * stay untouched, so earlier pending draws still see what they read. False when anything else pending
+ * writes into `r`. */
+static bool DeferPeek(DeferRect r, uint16_t *out)
+{
+   const PS_GPU *p = Defer.pixels;
+   const int32_t n = r.w * r.h;
+   uint16_t mask_and = p->MaskEvalAND, mask_or = p->MaskSetOR;
+   /* The FBWrite taking upload words, and the halfword its next word starts at. */
+   bool upload = p->InCmd == INCMD_FBWRITE;
+   DeferRect up = DeferMakeRect((int32_t)p->FBRW_X, (int32_t)p->FBRW_Y, (int32_t)p->FBRW_W, (int32_t)p->FBRW_H);
+   int32_t up_at = upload ? ((int32_t)p->FBRW_CurY - (int32_t)p->FBRW_Y) * up.w
+         + ((int32_t)p->FBRW_CurX - (int32_t)p->FBRW_X) : 0;
+   uint32_t i;
+   int32_t k;
+   for (k = 0; k < n; k++)
+      out[k] = texel_fetch(p, (r.x + k % r.w) & 1023, (r.y + k / r.w) & 511);
+   for (i = 0; i < Defer.nentries; i++)
+   {
+      const DeferEntry *e = &Defer.entries[i];
+      const uint32_t *cb = Defer.pool + e->words;
+      if (e->kind == DEFER_UPLOAD)
+      {
+         if (upload && DeferOverlap(up, r))
+            for (k = 0; k < n; k++)
+            {
+               const int32_t at = DeferOffsetIn(r, k, up) - up_at;
+               if (at >= 0 && at < 2 * (int32_t)e->count && !(out[k] & mask_and))
+                  out[k] = (uint16_t)(cb[at >> 1] >> ((at & 1) * 16)) | mask_or;
+            }
+         up_at += 2 * (int32_t)e->count;
+         continue;
+      }
+      if (e->kind != DEFER_COMMAND)
+         continue;
+      if (e->cc == 0xE6)
+      {
+         mask_or = (cb[0] & 1) ? 0x8000 : 0x0000;
+         mask_and = (cb[0] & 2) ? 0x8000 : 0x0000;
+         continue;
+      }
+      if (e->cc >= 0xA0 && e->cc <= 0xBF)
+      {
+         upload = true;
+         up = e->write;
+         up_at = 0;
+         continue;
+      }
+      if (!e->has_write || e->dead || !DeferOverlap(e->write, r))
+         continue;
+      /* Command_FBFill: every row unless LineSkipTest skips some; no mask test. */
+      if (e->cc != 0x02 || (e->display_mode & 0x24) == 0x24)
+         return false;
+      {
+         const uint16_t value = (uint16_t)(((cb[0] & 0xFF) >> 3) | (((cb[0] >> 8) & 0xFF) >> 3) << 5
+               | (((cb[0] >> 16) & 0xFF) >> 3) << 10);
+         for (k = 0; k < n; k++)
+            if (DeferOffsetIn(r, k, e->write) >= 0)
+               out[k] = value;
+      }
+   }
+   return true;
+}
+
+void GPU_ReadPixels(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t *out)
+{
+   const DeferRect r = DeferMakeRect(x, y, w, h);
+   int32_t k;
+   if (Defer.on && Defer.any_dirty && DeferTiles(r, false))
+   {
+      if (DeferPeek(r, out))
+         return;
+      DeferReplay();
+   }
+   for (k = 0; k < r.w * r.h; k++)
+      out[k] = texel_fetch(&GPU, (r.x + k % r.w) & 1023, (r.y + k / r.w) & 511);
 }
 
 void GPU_SettleAllPixels(void)

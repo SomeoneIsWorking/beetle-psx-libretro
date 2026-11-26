@@ -281,14 +281,15 @@ static INLINE void Update_CLUT_Cache_##SUFFIX(PS_GPU *g, uint16_t raw_clut) \
          const uint32_t cxo = (raw_clut & 0x3F) << 4; \
          const uint32_t count = ((TM_VAL) ? 256 : 16); \
          unsigned i; \
-         if (g->defer_log) \
-            GPU_SettlePixels((int32_t)cxo, y, (int32_t)count, 1); \
          g->DrawTimeAvail -= count; \
-         for (i = 0; i < count; i++) \
-         { \
-            uint16_t x = (cxo + i) & 0x3FF; \
-            g->CLUT_Cache[i] = texel_fetch(g, x, y); \
-         } \
+         if (g->defer_log) \
+            GPU_ReadPixels((int32_t)cxo, y, (int32_t)count, 1, g->CLUT_Cache); \
+         else \
+            for (i = 0; i < count; i++) \
+            { \
+               uint16_t x = (cxo + i) & 0x3FF; \
+               g->CLUT_Cache[i] = texel_fetch(g, x, y); \
+            } \
          g->CLUT_Cache_VB = new_ccvb; \
       } \
    } \
