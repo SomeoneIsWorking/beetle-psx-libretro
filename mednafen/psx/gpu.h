@@ -255,6 +255,9 @@ uint16_t *GPU_get_vram(void);
 void GPU_SetDeferPixels(bool on);
 void GPU_SettlePixels(int32_t x, int32_t y, int32_t w, int32_t h);
 void GPU_SettleAllPixels(void);
+/* Copies the w x h rect at (x, y) into out, row-major, as the commands so far leave it. A rect only pending fills
+ * and uploads write is answered from their data without drawing anything; otherwise it settles first. */
+void GPU_ReadPixels(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t *out);
 void     GPU_RestoreStateP1(bool load);
 void     GPU_RestoreStateP2(bool load);
 void     GPU_RestoreStateP3(void);
