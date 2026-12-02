@@ -15,6 +15,7 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 
+#include <math.h>
 #include <string.h>
 
 #include <boolean.h>
@@ -1213,7 +1214,8 @@ static INLINE void MultiplyMatrixByVector(uint32_t mx, uint32_t v, uint32_t cv, 
    MAC_to_IR(lm);
 }
 
-static INLINE void MultiplyMatrixByVector_PT(uint32_t mx, uint32_t v, uint32_t cv, uint32_t sf, int lm)
+/* exact: the view position before MAC and IR drop its fraction, saturated as IR1, IR2 and the Z FIFO are. */
+static INLINE void MultiplyMatrixByVector_PT(uint32_t mx, uint32_t v, uint32_t cv, uint32_t sf, int lm, double exact[3])
 {
    int64_t tmp[3];
    unsigned i,m;
@@ -1264,6 +1266,10 @@ static INLINE void MultiplyMatrixByVector_PT(uint32_t mx, uint32_t v, uint32_t c
    SET_Z_FIFO(1, Z_FIFO(2));
    SET_Z_FIFO(2, Z_FIFO(3));
    SET_Z_FIFO(3, Lm_D(tmp[2] >> 12, true));
+
+   for(i = 0; i < 2; i++)
+      exact[i] = fmin(fmax((double)tmp[i] / (double)(1 << sf), lm ? 0.0 : -32768.0), 32767.0);
+   exact[2] = fmin(fmax((double)tmp[2] / 4096.0, 0.0), 65535.0);
 }
 
 #define DECODE_FIELDS							\
@@ -1348,7 +1354,7 @@ static INLINE void check_mac_overflow(int64_t value)
       FLAGS |= 1 << 16;
 }
 
-static INLINE void TransformXY(int64_t h_div_sz, float precise_h_div_sz, float precise_z)
+static INLINE void TransformXY(int64_t h_div_sz, float precise_h_div_sz, float precise_z, const double exact[3])
 {
 
    float widescreen_hack_aspect_ratio = 0.75f; /* 16:9 default for unrecognized settings */
@@ -1394,8 +1400,17 @@ static INLINE void TransformXY(int64_t h_div_sz, float precise_h_div_sz, float p
       float fofy       = ((float)OFY / (float)(1 << 16));
 
       /* Increased precision calculation (sub-pixel precision) */
-      float precise_x  = fofx + ((float)IR1 * precise_h_div_sz) * ((widescreen_hack) ? widescreen_hack_aspect_ratio : 1.00);
-      float precise_y  = fofy + ((float)IR2 * precise_h_div_sz);
+      float view_x     = (float)IR1;
+      float view_y     = (float)IR2;
+      if (gte_current_regs()->exactPlaces)
+      {
+         precise_z        = float_max(H/2.f, (float)exact[2]);
+         precise_h_div_sz = (float)H / precise_z;
+         view_x           = (float)exact[0];
+         view_y           = (float)exact[1];
+      }
+      float precise_x  = fofx + (view_x * precise_h_div_sz) * ((widescreen_hack) ? widescreen_hack_aspect_ratio : 1.00);
+      float precise_y  = fofy + (view_y * precise_h_div_sz);
 
       /* Pack the freshly-written XY_FIFO[3] into a u32 for PGXP. The
        * previous code did `*((uint32*)&XY_FIFO[3])` which is a strict
@@ -1441,15 +1456,16 @@ static INLINE int32_t RTPS(uint32_t instr)
  int64_t h_div_sz;
  float precise_z;
  float precise_h_div_sz;
+ double exact[3];
  DECODE_FIELDS;
 
- MultiplyMatrixByVector_PT(Matrices_Rot, 0, CRVectors_T, sf, lm);
+ MultiplyMatrixByVector_PT(Matrices_Rot, 0, CRVectors_T, sf, lm, exact);
  h_div_sz = Divide(H, Z_FIFO(3));
 
  precise_z = float_max(H/2.f, (float)Z_FIFO(3));
  precise_h_div_sz  = (float)H / precise_z;
 
- TransformXY(h_div_sz, precise_h_div_sz, precise_z);
+ TransformXY(h_div_sz, precise_h_div_sz, precise_z, exact);
  TransformDQ(h_div_sz);
 
 #ifdef PSXPORT_HOOKS
@@ -1469,14 +1485,15 @@ static INLINE int32_t RTPT(uint32_t instr)
   int64_t h_div_sz;
   float precise_z;
   float precise_h_div_sz;
+  double exact[3];
 
-  MultiplyMatrixByVector_PT(Matrices_Rot, i, CRVectors_T, sf, lm);
+  MultiplyMatrixByVector_PT(Matrices_Rot, i, CRVectors_T, sf, lm, exact);
   h_div_sz = Divide(H, Z_FIFO(3));
 
   precise_z = float_max(H/2.f, (float)Z_FIFO(3));
   precise_h_div_sz  = (float)H / precise_z;
 
-  TransformXY(h_div_sz, precise_h_div_sz, precise_z);
+  TransformXY(h_div_sz, precise_h_div_sz, precise_z, exact);
 
   if(i == 2)
    TransformDQ(h_div_sz);
