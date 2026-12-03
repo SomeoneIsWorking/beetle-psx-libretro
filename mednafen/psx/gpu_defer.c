@@ -40,6 +40,9 @@ typedef struct
    bool field_ram_readout;
    DeferRect write;
    uint32_t write_rows; /* the 16-pixel VRAM rows `write` touches, bit ty */
+   /* An upload's first halfword within its FBWrite, and the mask bits its words are written under. */
+   int32_t upload_at;
+   uint16_t mask_and, mask_or;
    DeferRect reads[DEFER_MAX_READS];
    uint32_t words;    /* offset into the pool */
    uint32_t count;
@@ -54,6 +57,9 @@ static struct
    uint32_t *pool;
    uint32_t npool, pool_cap;
    uint32_t dirty[32];      /* 32x16-pixel tiles a pending command may write: bit tx of row ty */
+   /* Per 16-pixel row, the pending entries that write it, in log order. */
+   uint32_t *row_entries[32];
+   uint32_t row_count[32], row_cap[32];
    bool any_dirty;
    bool settling;
    /* The command running now on the logging GPU. */
@@ -173,6 +179,23 @@ static uint32_t DeferRows(DeferRect r)
       rows |= (ty1 - ty0 >= 32) ? 0xFFFFFFFFu : (((1u << (ty1 - ty0)) - 1u) << ty0);
    }
    return rows;
+}
+
+/* Files entry `index` under each row its write touches. */
+static void DeferIndexRows(uint32_t index, uint32_t rows)
+{
+   uint32_t ty;
+   for (ty = 0; ty < 32; ty++)
+   {
+      if (!(rows & (1u << ty)))
+         continue;
+      if (Defer.row_count[ty] == Defer.row_cap[ty])
+      {
+         Defer.row_cap[ty] = Defer.row_cap[ty] ? Defer.row_cap[ty] * 2 : 256;
+         Defer.row_entries[ty] = (uint32_t*)realloc(Defer.row_entries[ty], Defer.row_cap[ty] * sizeof(uint32_t));
+      }
+      Defer.row_entries[ty][Defer.row_count[ty]++] = index;
+   }
 }
 
 /* ---- notes, from the logging GPU's command handlers ---- */
@@ -351,6 +374,7 @@ static void DeferEndCommand(uint32_t cc, bool read_fifo, const uint32_t *cb, uns
    if (e->has_write)
    {
       e->write_rows = DeferRows(e->write);
+      DeferIndexRows(Defer.nentries - 1, e->write_rows);
       DeferTiles(e->write, true);
       Defer.any_dirty = true;
    }
@@ -384,6 +408,12 @@ static void DeferUploadWord(uint32_t word)
       e->has_write = 1;
       e->write = DeferMakeRect((int32_t)GPU.FBRW_X, (int32_t)GPU.FBRW_Y, (int32_t)GPU.FBRW_W, (int32_t)GPU.FBRW_H);
       e->write_rows = DeferRows(e->write);
+      /* Called ahead of FBWriteWord, so the cursor is this word's place. */
+      e->upload_at = ((int32_t)GPU.FBRW_CurY - (int32_t)GPU.FBRW_Y) * (int32_t)GPU.FBRW_W
+            + ((int32_t)GPU.FBRW_CurX - (int32_t)GPU.FBRW_X);
+      e->mask_and = (uint16_t)GPU.MaskEvalAND;
+      e->mask_or = (uint16_t)GPU.MaskSetOR;
+      DeferIndexRows(Defer.nentries - 1, e->write_rows);
       DeferTiles(e->write, true);
       Defer.any_dirty = true;
    }
@@ -424,6 +454,7 @@ static void DeferClear(void)
    Defer.npool = 0;
    Defer.upload_open = false;
    memset(Defer.dirty, 0, sizeof Defer.dirty);
+   memset(Defer.row_count, 0, sizeof Defer.row_count);
    Defer.any_dirty = false;
 }
 
@@ -441,68 +472,65 @@ static int32_t DeferOffsetIn(DeferRect r, int32_t k, DeferRect w)
    return (dx < w.w && dy < w.h) ? dy * w.w + dx : -1;
 }
 
+/* One pending entry's effect on `out`, the pixels of `r`: false when it is a write the log cannot
+ * answer without replaying. */
+static bool DeferPeekEntry(const DeferEntry *e, DeferRect r, int32_t n, uint16_t *out)
+{
+   const uint32_t *cb = Defer.pool + e->words;
+   int32_t k;
+   if (!e->has_write || e->dead || !DeferOverlap(e->write, r))
+      return true;
+   if (e->kind == DEFER_UPLOAD)
+   {
+      for (k = 0; k < n; k++)
+      {
+         const int32_t at = DeferOffsetIn(r, k, e->write) - e->upload_at;
+         if (at >= 0 && at < 2 * (int32_t)e->count && !(out[k] & e->mask_and))
+            out[k] = (uint16_t)(cb[at >> 1] >> ((at & 1) * 16)) | e->mask_or;
+      }
+      return true;
+   }
+   /* An FBWrite command's pixels are its upload entries. */
+   if (e->kind != DEFER_COMMAND || (e->cc >= 0xA0 && e->cc <= 0xBF))
+      return true;
+   /* Command_FBFill: every row unless LineSkipTest skips some; no mask test. */
+   if (e->cc != 0x02 || (e->display_mode & 0x24) == 0x24)
+      return false;
+   {
+      const uint16_t value = (uint16_t)(((cb[0] & 0xFF) >> 3) | (((cb[0] >> 8) & 0xFF) >> 3) << 5
+            | (((cb[0] >> 16) & 0xFF) >> 3) << 10);
+      for (k = 0; k < n; k++)
+         if (DeferOffsetIn(r, k, e->write) >= 0)
+            out[k] = value;
+   }
+   return true;
+}
+
 /* `r` as the log will leave it, built from the pending fills and uploads without replaying: the pixels
  * stay untouched, so earlier pending draws still see what they read. False when anything else pending
- * writes into `r`. */
+ * writes into `r`. A read within one 16-pixel row visits only that row's entries. */
 static bool DeferPeek(DeferRect r, uint16_t *out)
 {
    const PS_GPU *p = Defer.pixels;
    const int32_t n = r.w * r.h;
-   uint16_t mask_and = p->MaskEvalAND, mask_or = p->MaskSetOR;
-   /* The FBWrite taking upload words, and the halfword its next word starts at. */
-   bool upload = p->InCmd == INCMD_FBWRITE;
-   DeferRect up = DeferMakeRect((int32_t)p->FBRW_X, (int32_t)p->FBRW_Y, (int32_t)p->FBRW_W, (int32_t)p->FBRW_H);
-   int32_t up_at = upload ? ((int32_t)p->FBRW_CurY - (int32_t)p->FBRW_Y) * up.w
-         + ((int32_t)p->FBRW_CurX - (int32_t)p->FBRW_X) : 0;
    const uint32_t rows = DeferRows(r);
    uint32_t i;
    int32_t k;
    for (k = 0; k < n; k++)
       out[k] = texel_fetch(p, (r.x + k % r.w) & 1023, (r.y + k / r.w) & 511);
-   for (i = 0; i < Defer.nentries; i++)
+   if (rows != 0 && (rows & (rows - 1)) == 0)
    {
-      const DeferEntry *e = &Defer.entries[i];
-      const uint32_t *cb = Defer.pool + e->words;
-      if (e->kind == DEFER_UPLOAD)
-      {
-         if (upload && DeferOverlap(up, r))
-            for (k = 0; k < n; k++)
-            {
-               const int32_t at = DeferOffsetIn(r, k, up) - up_at;
-               if (at >= 0 && at < 2 * (int32_t)e->count && !(out[k] & mask_and))
-                  out[k] = (uint16_t)(cb[at >> 1] >> ((at & 1) * 16)) | mask_or;
-            }
-         up_at += 2 * (int32_t)e->count;
-         continue;
-      }
-      if (e->kind != DEFER_COMMAND)
-         continue;
-      if (e->cc == 0xE6)
-      {
-         mask_or = (cb[0] & 1) ? 0x8000 : 0x0000;
-         mask_and = (cb[0] & 2) ? 0x8000 : 0x0000;
-         continue;
-      }
-      if (e->cc >= 0xA0 && e->cc <= 0xBF)
-      {
-         upload = true;
-         up = e->write;
-         up_at = 0;
-         continue;
-      }
-      if (!e->has_write || e->dead || !(e->write_rows & rows) || !DeferOverlap(e->write, r))
-         continue;
-      /* Command_FBFill: every row unless LineSkipTest skips some; no mask test. */
-      if (e->cc != 0x02 || (e->display_mode & 0x24) == 0x24)
-         return false;
-      {
-         const uint16_t value = (uint16_t)(((cb[0] & 0xFF) >> 3) | (((cb[0] >> 8) & 0xFF) >> 3) << 5
-               | (((cb[0] >> 16) & 0xFF) >> 3) << 10);
-         for (k = 0; k < n; k++)
-            if (DeferOffsetIn(r, k, e->write) >= 0)
-               out[k] = value;
-      }
+      unsigned ty = 0;
+      while (!(rows & (1u << ty)))
+         ty++;
+      for (i = 0; i < Defer.row_count[ty]; i++)
+         if (!DeferPeekEntry(&Defer.entries[Defer.row_entries[ty][i]], r, n, out))
+            return false;
+      return true;
    }
+   for (i = 0; i < Defer.nentries; i++)
+      if ((Defer.entries[i].write_rows & rows) && !DeferPeekEntry(&Defer.entries[i], r, n, out))
+         return false;
    return true;
 }
 
@@ -554,5 +582,14 @@ void GPU_SetDeferPixels(bool on)
    Defer.entries = NULL;
    Defer.pool = NULL;
    Defer.entries_cap = Defer.pool_cap = 0;
+   {
+      unsigned ty;
+      for (ty = 0; ty < 32; ty++)
+      {
+         free(Defer.row_entries[ty]);
+         Defer.row_entries[ty] = NULL;
+         Defer.row_cap[ty] = 0;
+      }
+   }
    DeferClear();
 }
