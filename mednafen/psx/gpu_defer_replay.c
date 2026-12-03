@@ -99,12 +99,14 @@ static void DeferReplayPrefix(uint32_t count)
       memmove(Defer.entries, Defer.entries + count, (Defer.nentries - count) * sizeof(DeferEntry));
       Defer.nentries -= count;
       memset(Defer.dirty, 0, sizeof Defer.dirty);
+      memset(Defer.row_count, 0, sizeof Defer.row_count);
       Defer.any_dirty = false;
       for (i = 0; i < Defer.nentries; i++)
       {
          Defer.entries[i].words -= base;
          if (Defer.entries[i].has_write)
          {
+            DeferIndexRows(i, Defer.entries[i].write_rows);
             DeferTiles(Defer.entries[i].write, true);
             Defer.any_dirty = true;
          }
