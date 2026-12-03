@@ -39,6 +39,7 @@ typedef struct
    uint32_t display_ystart;
    bool field_ram_readout;
    DeferRect write;
+   uint32_t write_rows; /* the 16-pixel VRAM rows `write` touches, bit ty */
    DeferRect reads[DEFER_MAX_READS];
    uint32_t words;    /* offset into the pool */
    uint32_t count;
@@ -158,6 +159,20 @@ static bool DeferTileMap(uint32_t tiles[32], DeferRect r, bool mark)
 static bool DeferTiles(DeferRect r, bool mark)
 {
    return DeferTileMap(Defer.dirty, r, mark);
+}
+
+/* The 16-pixel rows of VRAM `r` touches, bit ty: a cheap first test before DeferOverlap. */
+static uint32_t DeferRows(DeferRect r)
+{
+   int32_t parts[4][4];
+   unsigned n = DeferSplit(r, parts), p;
+   uint32_t rows = 0;
+   for (p = 0; p < n; p++)
+   {
+      const int32_t ty0 = parts[p][1] >> 4, ty1 = (parts[p][3] + 15) >> 4;
+      rows |= (ty1 - ty0 >= 32) ? 0xFFFFFFFFu : (((1u << (ty1 - ty0)) - 1u) << ty0);
+   }
+   return rows;
 }
 
 /* ---- notes, from the logging GPU's command handlers ---- */
@@ -335,6 +350,7 @@ static void DeferEndCommand(uint32_t cc, bool read_fifo, const uint32_t *cb, uns
    }
    if (e->has_write)
    {
+      e->write_rows = DeferRows(e->write);
       DeferTiles(e->write, true);
       Defer.any_dirty = true;
    }
@@ -367,6 +383,7 @@ static void DeferUploadWord(uint32_t word)
       /* A settle may have replayed the FBWrite this continues: the rest of its rect is pending again. */
       e->has_write = 1;
       e->write = DeferMakeRect((int32_t)GPU.FBRW_X, (int32_t)GPU.FBRW_Y, (int32_t)GPU.FBRW_W, (int32_t)GPU.FBRW_H);
+      e->write_rows = DeferRows(e->write);
       DeferTiles(e->write, true);
       Defer.any_dirty = true;
    }
@@ -437,6 +454,7 @@ static bool DeferPeek(DeferRect r, uint16_t *out)
    DeferRect up = DeferMakeRect((int32_t)p->FBRW_X, (int32_t)p->FBRW_Y, (int32_t)p->FBRW_W, (int32_t)p->FBRW_H);
    int32_t up_at = upload ? ((int32_t)p->FBRW_CurY - (int32_t)p->FBRW_Y) * up.w
          + ((int32_t)p->FBRW_CurX - (int32_t)p->FBRW_X) : 0;
+   const uint32_t rows = DeferRows(r);
    uint32_t i;
    int32_t k;
    for (k = 0; k < n; k++)
@@ -472,7 +490,7 @@ static bool DeferPeek(DeferRect r, uint16_t *out)
          up_at = 0;
          continue;
       }
-      if (!e->has_write || e->dead || !DeferOverlap(e->write, r))
+      if (!e->has_write || e->dead || !(e->write_rows & rows) || !DeferOverlap(e->write, r))
          continue;
       /* Command_FBFill: every row unless LineSkipTest skips some; no mask test. */
       if (e->cc != 0x02 || (e->display_mode & 0x24) == 0x24)
