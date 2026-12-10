@@ -84,8 +84,8 @@ typedef struct
 // via GTE_BindState (gte_beetle.cpp) so two Cores keep SEPARATE GTE state. See gte_state.h.
 #include "gte_state.h"
 /* THE PSX GTE IS VANILLA. One GTE, one register file, single-threaded, exactly as the console — that
- * is the whole contract (USER, 2026-08-16: the PSX GTE is kept as is and must behave exactly as
- * in vanilla). The per-instance binding below exists for ONE reason only: SBS runs two Cores, and
+ * is the whole contract (user decision, 2026-08-16: the PSX GTE is kept as is and works as it
+ * does on the console). The per-instance binding below exists for ONE reason only: SBS runs two Cores, and
  * each Core is its own console, so each gets its own register file. Which Core is bound is guest
  * execution state, never host-thread state.
  *
