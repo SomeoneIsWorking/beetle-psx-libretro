@@ -444,6 +444,10 @@ typedef struct SpuState {
    uint32_t IntermediateBufferPos;
    int16_t IntermediateBuffer[SPU_OUTPUT_CAPACITY][2];
    uint16_t SPURAM[524288 / sizeof(uint16_t)];
+   /* psxport: samples the host holds beside sound RAM (SPU_HostSamples), a bit per voice: whose next start
+    * address is one of theirs, whose written start address is, and which play from them. */
+   const uint16_t *HostSamples;
+   uint32_t HostNext, HostStart, HostPlaying;
 } SpuState;
 static SpuState spu_default_state;
 static SpuState *spu_cur = &spu_default_state;
@@ -477,6 +481,10 @@ static SpuState *spu_cur = &spu_default_state;
 #define IntermediateBufferPos (spu_cur->IntermediateBufferPos)
 #define IntermediateBuffer (spu_cur->IntermediateBuffer)
 #define SPURAM       (spu_cur->SPURAM)
+#define HostSamples  (spu_cur->HostSamples)
+#define HostNext     (spu_cur->HostNext)
+#define HostStart    (spu_cur->HostStart)
+#define HostPlaying  (spu_cur->HostPlaying)
 
 /* Per-instance binding (psxport). spu_state.h declares these for the C++ side (game.h / native_boot). */
 void *SPU_NewState(void)   { return calloc(1, sizeof(SpuState)); }
@@ -487,6 +495,16 @@ void  SPU_BindState(void *p){ spu_cur = p ? (SpuState*)p : &spu_default_state; }
  * live) so the PSX-fallback core and native core can be compared. Read-only peek, no state change. */
 void SPU_PeekRAM(uint8_t *dst) { memcpy(dst, SPURAM, sizeof(SPURAM)); }
 void SPU_PokeRAM(const uint8_t *src) { memcpy(SPURAM, src, sizeof(SPURAM)); }
+
+/* A second sound RAM of 512 KB for voices, owned by the caller and laid out like the first; null ends it. */
+void SPU_HostSamples(const uint16_t *samples) { HostSamples = samples; }
+/* Whether the next start address written to these voices (a bit each) is one in the host's samples. */
+void SPU_StartFromHost(uint32_t voices, bool host) { HostNext = host ? HostNext | voices : HostNext & ~voices; }
+
+static INLINE const uint16_t *VoiceRAM(unsigned voice)
+{
+   return ((HostPlaying >> voice) & 1) && HostSamples ? HostSamples : SPURAM;
+}
 
 /* Forward declarations for SPU_Sweep operations; defined further down. */
 static INLINE void SPU_Sweep_Power(SPU_Sweep *sweep);
@@ -568,6 +586,7 @@ static void SPU_WR_RVB(uint16_t raw_offs, int16_t sample);
 
    VoiceOn = 0;
    VoiceOff = 0;
+   HostNext = HostStart = HostPlaying = 0;
 
    BlockEnd = 0;
 
@@ -753,7 +772,7 @@ static void SPU_RunDecoder(SPU_Voice *voice)
 
    if((voice->CurAddr & 0x7) == 0)
    {
-      const uint16_t CV = SPURAM[voice->CurAddr];
+      const uint16_t CV = VoiceRAM(voice - Voices)[voice->CurAddr];
       voice->DecodeShift = CV & 0xF;
       voice->DecodeWeight = (CV >> 4) & 0xF;
       voice->DecodeFlags = (CV >> 8) & 0xFF;
@@ -777,7 +796,7 @@ static void SPU_RunDecoder(SPU_Voice *voice)
       int i;
       int16_t *tb = &voice->DecodeBuffer[voice->DecodeWritePos];
 
-      CV = SPURAM[voice->CurAddr];
+      CV = VoiceRAM(voice - Voices)[voice->CurAddr];
       shift = voice->DecodeShift;
 
       if(MDFN_UNLIKELY(shift > 12))
@@ -1379,6 +1398,7 @@ static INLINE void SPU_RunNoise(void)
 
             voice->CurPhase = 0;
             voice->CurAddr = voice->StartAddr & ~0x7;
+            HostPlaying = (HostPlaying & ~(1U << voice_num)) | (HostStart & (1U << voice_num));
             voice->IgnoreSampLA = false;
          }
 
@@ -1661,6 +1681,8 @@ int SPU_Render(int16_t *out, int max_frames)
             break;
          case 0x06:
             voice->StartAddr = (V << 2) & 0x3FFFF;
+            HostStart = (HostStart & ~(1U << (voice - Voices))) | (HostNext & (1U << (voice - Voices)));
+            HostNext &= ~(1U << (voice - Voices));
             break;
          case 0x08:
             voice->ADSRControl &= 0xFFFF0000;
@@ -1991,10 +2013,18 @@ int SPU_Render(int16_t *out, int max_frames)
       SFVAR(clock_divider),
 
       SFARRAY16(SPURAM, 524288 / sizeof(uint16_t)),
+
+      SFVAR(HostNext),
+      SFVAR(HostStart),
+      SFVAR(HostPlaying),
       SFEND
    };
 #undef SFSWEEP
    int ret = 1;
+
+   /* An older state has no such voices. */
+   if(load)
+      HostNext = HostStart = HostPlaying = 0;
 
    ret &= MDFNSS_StateAction(sm, load, data_only, StateRegs, "SPU");
 
