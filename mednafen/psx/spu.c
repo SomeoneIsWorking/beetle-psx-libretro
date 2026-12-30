@@ -422,8 +422,11 @@ extern bool psx_spu_silent_voice_opt;
  * bound instance, the macros keep every reference below unchanged, and SPU_BindState (set per core
  * frame-step, from the explicit Core) selects it. Heap-allocated per Game (SPU_NewState). */
 #include <stdlib.h>
+/* psxport: voices beside the console's 24, which play on what a busy voice was moved out of (SPU_KeepPlaying). */
+#define SPU_VOICES 24
+#define SPU_KEPT_VOICES 8
 typedef struct SpuState {
-   SPU_Voice Voices[24];
+   SPU_Voice Voices[SPU_VOICES + SPU_KEPT_VOICES];
    uint32_t NoiseDivider, NoiseCounter;
    uint16_t LFSR;
    uint32_t FM_Mode, Noise_Mode, Reverb_Mode;
@@ -448,6 +451,9 @@ typedef struct SpuState {
     * address is one of theirs, whose written start address is, and which play from them. */
    const uint16_t *HostSamples;
    uint32_t HostNext, HostStart, HostPlaying;
+   /* psxport: how many voices run, whether one was ever kept; a bit per kept voice that feeds the reverb. */
+   int VoiceCount;
+   uint32_t KeptReverb;
 } SpuState;
 static SpuState spu_default_state;
 static SpuState *spu_cur = &spu_default_state;
@@ -485,6 +491,8 @@ static SpuState *spu_cur = &spu_default_state;
 #define HostNext     (spu_cur->HostNext)
 #define HostStart    (spu_cur->HostStart)
 #define HostPlaying  (spu_cur->HostPlaying)
+#define VoiceCount   (spu_cur->VoiceCount)
+#define KeptReverb   (spu_cur->KeptReverb)
 
 /* Per-instance binding (psxport). spu_state.h declares these for the C++ side (game.h / native_boot). */
 void *SPU_NewState(void)   { return calloc(1, sizeof(SpuState)); }
@@ -505,6 +513,71 @@ static INLINE const uint16_t *VoiceRAM(unsigned voice)
 {
    return ((HostPlaying >> voice) & 1) && HostSamples ? HostSamples : SPURAM;
 }
+
+/* The kept voices silent, as they start. A machine state does not hold them. */
+static void DropKeptVoices(void)
+{
+   int i;
+   for(i = SPU_VOICES; i < SPU_VOICES + SPU_KEPT_VOICES; i++)
+   {
+      memset(&Voices[i], 0, sizeof(Voices[i]));
+      Voices[i].ADSR.Phase = ADSR_RELEASE;
+   }
+   HostPlaying &= (1U << SPU_VOICES) - 1;
+   KeptReverb = 0;
+   VoiceCount = SPU_VOICES;
+}
+
+/* Whether the sample `voice` plays goes round for ever; one that ends going round its last, silent block does not. */
+static bool VoiceLoops(unsigned voice)
+{
+   const SPU_Voice *playing = &Voices[voice];
+   const uint16_t *ram = VoiceRAM(voice);
+   uint32_t block = playing->CurAddr & 0x3FFF8;
+   uint32_t loop = playing->LoopAddr & 0x3FFF8;
+   unsigned i;
+
+   if((playing->CurAddr & 0x7) == 0 && (playing->DecodeFlags & 0x1))
+      return (playing->DecodeFlags & 0x2) && ((block - 8) & 0x3FFF8) != loop;
+   for(i = 0; i < 0x40000 / 8; i++, block = (block + 8) & 0x3FFF8)
+   {
+      const unsigned flags = ram[block] >> 8;
+      if(flags & 0x4)
+         loop = block;
+      if(flags & 0x1)
+         return (flags & 0x2) && block != loop;
+   }
+   return true;
+}
+
+/* Moves what `voice` plays to a kept voice, which plays it to its end, and silences `voice` for its next start: false,
+ * with nothing moved, for noise and for a sample that loops, which only its owner can stop. With every kept voice busy
+ * the quietest gives way. */
+bool SPU_KeepPlaying(unsigned voice)
+{
+   const uint32_t bit = 1U << voice;
+   int i, kept = SPU_VOICES;
+
+   if(Voices[voice].ADSR.EnvLevel == 0 && Voices[voice].ADSR.Phase == ADSR_RELEASE)
+      return true;
+   if((Noise_Mode & bit) || VoiceLoops(voice))
+      return false;
+   for(i = SPU_VOICES; i < SPU_VOICES + SPU_KEPT_VOICES; i++)
+   {
+      if(Voices[i].ADSR.EnvLevel < Voices[kept].ADSR.EnvLevel)
+         kept = i;
+   }
+   Voices[kept] = Voices[voice];
+   HostPlaying = (HostPlaying & ~(1U << kept)) | ((HostPlaying & bit) ? 1U << kept : 0);
+   KeptReverb = (KeptReverb & ~(1U << kept)) | ((Reverb_Mode & bit) ? 1U << kept : 0);
+   Voices[voice].ADSR.Phase = ADSR_RELEASE;
+   Voices[voice].ADSR.EnvLevel = 0;
+   VoiceCount = SPU_VOICES + SPU_KEPT_VOICES;
+   return true;
+}
+
+/* Ends what the kept voices play. */
+void SPU_EndKept(void) { DropKeptVoices(); }
 
 /* Forward declarations for SPU_Sweep operations; defined further down. */
 static INLINE void SPU_Sweep_Power(SPU_Sweep *sweep);
@@ -587,6 +660,7 @@ static void SPU_WR_RVB(uint16_t raw_offs, int16_t sample);
    VoiceOn = 0;
    VoiceOff = 0;
    HostNext = HostStart = HostPlaying = 0;
+   DropKeptVoices();
 
    BlockEnd = 0;
 
@@ -721,7 +795,7 @@ static void SPU_RunDecoder(SPU_Voice *voice)
 
    if(voice->DecodeAvail >= 11)
    {
-      if(SPUControl & 0x40)
+      if((SPUControl & 0x40) && voice - Voices < SPU_VOICES)
       {
          unsigned test_addr = (voice->CurAddr - 1) & 0x3FFFF;
          if(IRQAddr == test_addr || IRQAddr == (test_addr & 0x3FFF8))
@@ -747,9 +821,10 @@ static void SPU_RunDecoder(SPU_Voice *voice)
       {
          voice->CurAddr = voice->LoopAddr & ~0x7;
 
-         BlockEnd |= 1 << (voice - Voices);
+         if(voice - Voices < SPU_VOICES)
+            BlockEnd |= 1 << (voice - Voices);
 
-         if(!(voice->DecodeFlags & 0x2))	/* Force enveloping to 0 if not "looping".  TODO: Should we reset the ADSR divider counter too? */
+         if(!(voice->DecodeFlags & 0x2) || voice - Voices >= SPU_VOICES)	/* Force enveloping to 0 if not "looping".  TODO: Should we reset the ADSR divider counter too? */
          {
             if(!(Noise_Mode & (1 << (voice - Voices))))
             {
@@ -760,7 +835,7 @@ static void SPU_RunDecoder(SPU_Voice *voice)
       }
    }
 
-   if(SPUControl & 0x40)
+   if((SPUControl & 0x40) && voice - Voices < SPU_VOICES)
    {
       unsigned test_addr = voice->CurAddr & 0x3FFFF;
       if(IRQAddr == test_addr || IRQAddr == (test_addr & 0x3FFF8))
@@ -1238,7 +1313,7 @@ static INLINE void SPU_RunNoise(void)
       if(regs.Regs[0xD6] == 0x4)	/* TODO: Investigate more(case 0x2C in global regs r/w handler) */
          regs.s.global.s.SPUStatus |= (CWA & 0x100) ? 0x800 : 0x000;
 
-      for(voice_num = 0; voice_num < 24; voice_num++)
+      for(voice_num = 0; voice_num < VoiceCount; voice_num++)
       {
          SPU_Voice *voice = &Voices[voice_num];
          int32_t voice_pvs;
@@ -1311,7 +1386,7 @@ static INLINE void SPU_RunNoise(void)
          accum[0] += l;
          accum[1] += r;
 
-         if(Reverb_Mode & (1 << voice_num))
+         if((voice_num < SPU_VOICES ? Reverb_Mode : KeptReverb) & (1U << voice_num))
          {
             accum_fv[0] += l;
             accum_fv[1] += r;
@@ -2031,6 +2106,7 @@ int SPU_Render(int16_t *out, int max_frames)
    if(load)
    {
       unsigned i;
+      DropKeptVoices();
       for(i = 0; i < 24; i++)
       {
          Voices[i].DecodeReadPos &= 0x1F;
